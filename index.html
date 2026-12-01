@@ -1,0 +1,20 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+	<meta charset="utf-8">
+	<title>HoloCube RemoteRenderer</title>
+	<meta name="viewport" content="width=device-width, initial-scale=1">
+	<style>
+		body { margin: 0; background: #222; color: #ddd; font: 13px system-ui, sans-serif; }
+		#info { position: absolute; left: 12px; bottom: 12px; max-width: 520px; line-height: 1.4; }
+		canvas { display: block; }
+	</style>
+</head>
+<body>
+	<div id="info">
+		<b>HoloCube RemoteRenderer</b> — renders face frames on request and streams colour + depth over a WebRTC DataChannel.<br>
+		Keep this tab visible: background tabs are throttled. The preview shows the last face rendered.
+	</div>
+	<script type="module" src="./renderer.js"></script>
+</body>
+</html>
