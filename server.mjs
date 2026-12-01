@@ -6,11 +6,17 @@
  * Static: serves the workspace folder (parent of RemoteRenderer/), so the renderer page can import
  * HoloCube's three.js copy, remote scene and protocol:  /RemoteRenderer/  and  /HoloCube/.
  *
- * Signaling (only used to set up the peer connection; frames go over the DataChannel):
- *   GET  /signal/events?room=R&role=renderer|client   Server-Sent Events stream of messages for this peer
- *   POST /signal/send?room=R&role=renderer|client     JSON body, forwarded to the other role of the room
- * When a peer connects, the other one receives {type:"peer", role}. CORS is open so a HoloCube page
- * served from another origin (e.g. tools/serve.mjs) can connect.
+ * Signaling (only used to set up the peer connections; frames go over DataChannels).
+ * A room has one renderer and any number of clients (e.g. a desktop page and a headset).
+ *   GET  /signal/events?room=R&role=renderer|client   Server-Sent Events stream of messages for this peer.
+ *                                                      First message: {type:"hello", id}.
+ *   POST /signal/send?room=R&role=...&id=ID            JSON body. From a client: forwarded to the renderer
+ *                                                      with `from` = client id. From the renderer: forwarded
+ *                                                      to the client named by `to`.
+ * Events: the renderer receives {type:"peer", role:"client", id} / {type:"peer-left", role:"client", id};
+ * clients receive {type:"peer", role:"renderer"} / {type:"peer-left", role:"renderer"}.
+ * A second renderer page replaces the first, which receives {type:"replaced"} and must stop.
+ * CORS is open so a HoloCube page served from another origin can connect.
  */
 import { createServer } from "node:http";
 import { readFile } from "node:fs/promises";
@@ -26,53 +32,65 @@ const types = {
 };
 const CORS = { "Access-Control-Allow-Origin": "*", "Access-Control-Allow-Headers": "Content-Type" };
 
-/** room -> { renderer?: ServerResponse, client?: ServerResponse } */
+/** room -> { renderer: {id, res} | null, clients: Map<id, res> } */
 const rooms = new Map();
-const other = (role) => (role === "renderer" ? "client" : "renderer");
+let nextId = 1;
 
 function push(res, message) {
 	res?.write(`data: ${JSON.stringify(message)}\n\n`);
+}
+
+function openEvents(req, res, room, role, peers) {
+	res.writeHead(200, { ...CORS, "Content-Type": "text/event-stream", "Cache-Control": "no-store", Connection: "keep-alive" });
+	const id = String(nextId++);
+	push(res, { type: "hello", id });
+
+	if (role === "renderer") {
+		if (peers.renderer) { push(peers.renderer.res, { type: "replaced" }); peers.renderer.res.end(); }
+		peers.renderer = { id, res };
+		for (const client of peers.clients.values()) push(client, { type: "peer", role: "renderer" });
+	} else {
+		peers.clients.set(id, res);
+		if (peers.renderer) {
+			push(peers.renderer.res, { type: "peer", role: "client", id });
+			push(res, { type: "peer", role: "renderer" });
+		}
+	}
+	console.log(`[${room}] ${role} ${id} connected (${peers.clients.size} client(s), renderer ${peers.renderer ? "on" : "off"})`);
+
+	const keepAlive = setInterval(() => res.write(": ping\n\n"), 15000);
+	req.on("close", () => {
+		clearInterval(keepAlive);
+		if (role === "renderer" && peers.renderer?.id === id) {
+			peers.renderer = null;
+			for (const client of peers.clients.values()) push(client, { type: "peer-left", role: "renderer" });
+		} else if (role === "client" && peers.clients.delete(id)) {
+			push(peers.renderer?.res, { type: "peer-left", role: "client", id });
+		} else return;
+		console.log(`[${room}] ${role} ${id} left`);
+	});
 }
 
 function signal(req, res, url) {
 	const room = url.searchParams.get("room") || "default";
 	const role = url.searchParams.get("role");
 	if (role !== "renderer" && role !== "client") { res.writeHead(400, CORS).end("role must be renderer or client"); return; }
-	if (!rooms.has(room)) rooms.set(room, {});
+	if (!rooms.has(room)) rooms.set(room, { renderer: null, clients: new Map() });
 	const peers = rooms.get(room);
 
-	if (url.pathname === "/signal/events") {
-		res.writeHead(200, { ...CORS, "Content-Type": "text/event-stream", "Cache-Control": "no-store", Connection: "keep-alive" });
-		res.write(": connected\n\n");
-		peers[role]?.end(); // a newer page replaces the previous one
-		peers[role] = res;
-		console.log(`[${room}] ${role} connected`);
-		push(peers[other(role)], { type: "peer", role });
-		if (peers[other(role)]) push(res, { type: "peer", role: other(role) });
-		const keepAlive = setInterval(() => res.write(": ping\n\n"), 15000);
-		req.on("close", () => {
-			clearInterval(keepAlive);
-			if (peers[role] === res) {
-				delete peers[role];
-				console.log(`[${room}] ${role} left`);
-				push(peers[other(role)], { type: "peer-left", role });
-			}
-		});
-		return;
-	}
+	if (url.pathname === "/signal/events") { openEvents(req, res, room, role, peers); return; }
 
 	if (url.pathname === "/signal/send" && req.method === "POST") {
 		let body = "";
 		req.on("data", (chunk) => (body += chunk));
 		req.on("end", () => {
-			try {
-				const target = peers[other(role)];
-				if (!target) { res.writeHead(409, CORS).end("peer not connected"); return; }
-				push(target, JSON.parse(body));
-				res.writeHead(204, CORS).end();
-			} catch {
-				res.writeHead(400, CORS).end("bad json");
-			}
+			let message;
+			try { message = JSON.parse(body); } catch { res.writeHead(400, CORS).end("bad json"); return; }
+			const target = role === "client" ? peers.renderer?.res : peers.clients.get(String(message.to));
+			if (!target) { res.writeHead(409, CORS).end("peer not connected"); return; }
+			if (role === "client") message.from = url.searchParams.get("id");
+			push(target, message);
+			res.writeHead(204, CORS).end();
 		});
 		return;
 	}

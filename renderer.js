@@ -7,15 +7,16 @@
  *   3. encode colour as JPEG / WebP / PNG and depth as Uint16 (optionally deflated),
  *   4. send the frame with the camera it was rendered with (protocol: HoloCube/src/remote/protocol.js).
  *
- * Scheduling: only the latest request per (eye, axis) is kept; each face is rendered at most
- * `maxFps` times per second, and rendering pauses while the channel's send buffer is full.
+ * Several clients can connect (one DataChannel each).
+ * Scheduling: only the latest request per (client, eye, axis) is kept; each face is rendered at most
+ * `maxFps` times per second, and a client is skipped while its send buffer is full.
  *
  * URL parameters override the settings: ?room=default&resolution=1024&signal=http://host:8090
  */
 import * as THREE from "../HoloCube/three/three.module.js";
 import { GUI } from "../HoloCube/three/libs/lil-gui.module.min.js";
 import { createRemoteScene } from "../HoloCube/src/scene/remoteScene.js";
-import { connectPeer } from "../HoloCube/src/remote/peer.js";
+import { connectRenderer } from "../HoloCube/src/remote/peer.js";
 import * as P from "../HoloCube/src/remote/protocol.js";
 
 const query = new URLSearchParams(location.search);
@@ -29,7 +30,7 @@ const settings = {
 	maxFps: 30, // per face
 	content: "lungs",
 };
-const stats = { state: "disconnected", requests: 0, framesPerSecond: 0, renderMs: 0, encodeMs: 0, kBPerFrame: 0, Mbps: 0, pending: 0, bufferedKB: 0 };
+const stats = { state: "disconnected", clients: 0, requests: 0, framesPerSecond: 0, renderMs: 0, encodeMs: 0, kBPerFrame: 0, Mbps: 0, pending: 0, bufferedKB: 0 };
 
 /// Renderer and scene
 const renderer = new THREE.WebGLRenderer({ antialias: false });
@@ -138,25 +139,22 @@ async function renderFrame(request) {
 
 /// Scheduling: latest request per face, max fps per face, back-pressure on the send buffer
 const MAX_BUFFERED = 8 * 1024 * 1024;
-const pending = new Map(); // "eye/axis" -> request
+const pending = new Map(); // "client/eye/axis" -> request (latest only)
 const lastRender = new Map();
-let channel = null;
+const channels = new Map(); // client id -> RTCDataChannel
 let busy = false;
-const bufferLow = () => new Promise((r) => {
-	channel.addEventListener("bufferedamountlow", r, { once: true });
-	setTimeout(r, 100);
-});
 
 async function pump() {
 	if (busy) return;
 	busy = true;
 	try {
-		while (channel?.readyState === "open" && pending.size) {
-			if (channel.bufferedAmount > MAX_BUFFERED) { await bufferLow(); continue; }
+		while (pending.size) {
 			const now = performance.now();
 			const interval = 1000 / settings.maxFps;
 			let next = null;
 			for (const [key, r] of pending) {
+				if (r.channel.readyState !== "open") { pending.delete(key); continue; }
+				if (r.channel.bufferedAmount > MAX_BUFFERED) continue; // this client is behind: skip it for now
 				const due = (lastRender.get(key) ?? -Infinity) + interval;
 				if (due <= now && (!next || r.receivedAt < next.receivedAt)) next = r;
 			}
@@ -166,8 +164,8 @@ async function pump() {
 			pending.delete(next.key);
 			lastRender.set(next.key, now);
 			const { message, renderMs, encodeMs } = await renderFrame(next);
-			if (channel?.readyState !== "open") break;
-			P.sendChunked(channel, message);
+			if (next.channel.readyState !== "open") continue;
+			P.sendChunked(next.channel, message);
 			account(message.byteLength, renderMs, encodeMs);
 		}
 	} catch (e) {
@@ -194,35 +192,40 @@ setInterval(() => {
 	stats.renderMs = +(windowRender / n).toFixed(1);
 	stats.encodeMs = +(windowEncode / n).toFixed(1);
 	stats.pending = pending.size;
-	stats.bufferedKB = channel ? Math.round(channel.bufferedAmount / 1024) : 0;
+	stats.bufferedKB = Math.round([...channels.values()].reduce((sum, c) => sum + c.bufferedAmount, 0) / 1024);
+	stats.clients = channels.size;
 	windowStart = performance.now();
 	windowFrames = windowBytes = windowRender = windowEncode = 0;
 }, 1000);
 
-function onMessage(buffer) {
+function onMessage(buffer, clientId, channel) {
 	if (P.messageType(buffer) !== P.MSG_REQUEST) return;
 	const request = P.decodeRequest(buffer);
-	request.key = `${request.eye}/${request.axis}`;
+	request.key = `${clientId}/${request.eye}/${request.axis}`;
+	request.channel = channel;
 	request.receivedAt = performance.now();
 	pending.set(request.key, request);
 	stats.requests++;
 	pump();
 }
 
-/// Connection
-const reassembler = new P.Reassembler(onMessage);
+/// Connection: one DataChannel per client
 let peer = null;
 function connect() {
 	peer?.close();
-	peer = connectPeer({
+	peer = connectRenderer({
 		signalUrl: settings.signalUrl,
 		room: settings.room,
-		role: "renderer",
 		onState: (s) => (stats.state = s),
-		onChannel: (ch) => {
-			channel = ch;
-			channel.bufferedAmountLowThreshold = MAX_BUFFERED / 2;
+		onChannel: (channel, clientId) => {
+			channels.set(clientId, channel);
+			const reassembler = new P.Reassembler((buffer) => onMessage(buffer, clientId, channel));
 			channel.onmessage = (e) => reassembler.push(e.data);
+			stats.state = "serving";
+		},
+		onClientClosed: (clientId) => {
+			channels.delete(clientId);
+			for (const key of [...lastRender.keys()]) if (key.startsWith(`${clientId}/`)) lastRender.delete(key);
 		},
 	});
 }
@@ -234,6 +237,7 @@ connection.add(settings, "signalUrl").name("signaling URL");
 connection.add(settings, "room");
 connection.add({ connect }, "connect").name("(re)connect");
 connection.add(stats, "state").listen().disable();
+connection.add(stats, "clients").listen().disable();
 
 const encoding = gui.addFolder("Encoding");
 encoding.add(settings, "resolution", [256, 512, 1024, 2048]).name("face resolution (px)");
