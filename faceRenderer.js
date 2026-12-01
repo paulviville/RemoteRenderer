@@ -14,6 +14,7 @@
  */
 import * as THREE from "../HoloCube/three/three.module.js";
 import * as P from "../HoloCube/src/remote/protocol.js";
+import VideoEncoders from "./videoEncoders.js";
 
 const fullScreenVertex = /* glsl */ `varying vec2 vUv; void main () { vUv = uv; gl_Position = vec4( position.xy, 0.0, 1.0 ); }`;
 
@@ -68,6 +69,8 @@ export default class FaceRenderer {
 	#workers = [];
 	#jobs = new Map();
 	#nextJob = 0;
+	/** WebCodecs encoders for video colour formats (one per face stream). */
+	video = new VideoEncoders();
 
 	/** Colour texture of the last rendered face (for the preview). */
 	get lastColor() { return this.#colorTarget?.texture ?? null; }
@@ -131,7 +134,7 @@ export default class FaceRenderer {
 		const id = this.#nextJob++;
 		return new Promise((resolve) => {
 			this.#jobs.set(id, resolve);
-			worker.postMessage({ id, ...job }, [job.colorPixels.buffer, job.packedPixels.buffer]);
+			worker.postMessage({ id, ...job }, [job.colorPixels?.buffer, job.packedPixels.buffer].filter(Boolean));
 		});
 	}
 
@@ -191,16 +194,32 @@ export default class FaceRenderer {
 
 		// Colour rows stay bottom-to-top (GL order); the client uploads them without flipping.
 		const flags = (s.depthDeflate ? P.DEPTH_DEFLATE : 0) | (s.depthDelta && bits > 8 ? P.DEPTH_DELTA : 0);
-		const { color, depth, encodeMs } = await this.#encode({
-			size, colorPixels, packedPixels, colorFormat: s.colorFormat, quality: s.quality, bits, flags,
+		const colorFormat = P.COLOR_FORMATS.indexOf(s.colorFormat);
+		const isVideo = P.isVideoFormat(colorFormat);
+		// Video: encode on this thread now, so the frames of a stream enter their encoder in request order.
+		const videoChunk = isVideo
+			? this.video.encode(request.key, colorPixels, size, { format: s.colorFormat, bitrateMbps: s.videoBitrate, fps: s.maxFps, keyInterval: s.keyInterval })
+			: null;
+		const tv = performance.now();
+		const encoded = await this.#encode({
+			size, colorPixels: isVideo ? null : colorPixels, packedPixels, colorFormat: s.colorFormat, quality: s.quality, bits, flags,
 		});
+		let { color, depth, encodeMs } = encoded;
+		let colorFlags = 0;
+		if (videoChunk) {
+			const chunk = await videoChunk;
+			color = chunk.data;
+			colorFlags = chunk.key ? P.COLOR_KEYFRAME : 0;
+			encodeMs = Math.max(encodeMs, performance.now() - tv);
+		}
 		const message = P.encodeFrame({
 			...request,
 			renderMs: t1 - t0,
 			encodeMs,
 			width: size,
 			height: size,
-			colorFormat: P.COLOR_FORMATS.indexOf(s.colorFormat),
+			colorFormat,
+			colorFlags,
 			depthFormat: format,
 			depthFlags: flags,
 		}, color, depth);

@@ -30,7 +30,9 @@ const settings = {
 	room: query.get("room") ?? "default",
 	resolution: Number(query.get("resolution") ?? 1024),
 	colorFormat: "image/jpeg",
-	quality: 0.8,
+	quality: 0.8,      // image codecs
+	videoBitrate: 4,   // Mbit/s per face stream (video codecs)
+	keyInterval: 60,   // frames between video key frames
 	depthFormat: "linear12",
 	depthDelta: true,
 	depthDeflate: true,
@@ -76,6 +78,7 @@ const pending = new Map(); // "client/eye/axis" -> latest request
 const lastRender = new Map();
 const channels = new Map(); // client id -> RTCDataChannel
 let inFlight = 0;
+const sendChain = new Map(); // "client/eye/axis" -> promise of the last frame sent
 
 function pump() {
 	while (pending.size && inFlight < settings.inFlight) {
@@ -92,13 +95,17 @@ function pump() {
 		pending.delete(next.key);
 		lastRender.set(next.key, now);
 		inFlight++;
-		faceRenderer.render(next, settings).then(({ message, renderMs, readMs, encodeMs }) => {
+		// Frames of one face are sent in the order they were issued (video delta frames depend on it),
+		// even when frames of the same face are in flight together and finish out of order.
+		const result = faceRenderer.render(next, settings);
+		const sent = (sendChain.get(next.key) ?? Promise.resolve()).then(() => result).then(({ message, renderMs, readMs, encodeMs }) => {
 			if (next.channel.readyState === "open") P.sendChunked(next.channel, message);
 			account(message.byteLength, renderMs, readMs, encodeMs);
 		}).catch((e) => console.error(e)).finally(() => {
 			inFlight--;
 			pump();
 		});
+		sendChain.set(next.key, sent);
 	}
 }
 
@@ -159,6 +166,8 @@ function connect() {
 			channels.delete(clientId);
 			for (const key of [...lastRender.keys()]) if (key.startsWith(`${clientId}/`)) lastRender.delete(key);
 			sceneView.removeFrusta(`${clientId}/`);
+			faceRenderer.video.close(`${clientId}/`);
+			for (const key of [...sendChain.keys()]) if (key.startsWith(`${clientId}/`)) sendChain.delete(key);
 		},
 	});
 }
@@ -174,8 +183,13 @@ connection.add(stats, "clients").listen().disable();
 
 const encoding = gui.addFolder("Encoding");
 encoding.add(settings, "resolution", [256, 512, 768, 1024, 2048]).name("face resolution (px)");
-encoding.add(settings, "colorFormat", { JPEG: "image/jpeg", WebP: "image/webp", PNG: "image/png" }).name("colour codec");
-encoding.add(settings, "quality", 0.1, 1, 0.05).name("colour quality");
+encoding.add(settings, "colorFormat", {
+	JPEG: "image/jpeg", WebP: "image/webp", PNG: "image/png",
+	"H.264 video (WebCodecs)": "video/h264", "VP9 video (WebCodecs)": "video/vp9", "AV1 video (WebCodecs)": "video/av1",
+}).name("colour codec");
+encoding.add(settings, "quality", 0.1, 1, 0.05).name("image quality");
+encoding.add(settings, "videoBitrate", 0.5, 30, 0.5).name("video bitrate per face (Mbit/s)");
+encoding.add(settings, "keyInterval", 1, 300, 1).name("video key-frame interval");
 encoding.add(settings, "depthFormat", {
 	"window, 16 bit": "window16", "linear in box, 16 bit": "linear16", "linear in box, 12 bit": "linear12", "linear in box, 8 bit": "linear8",
 }).name("depth format");
