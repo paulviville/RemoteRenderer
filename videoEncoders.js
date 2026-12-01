@@ -13,6 +13,8 @@
  */
 import * as P from "../HoloCube/src/remote/protocol.js";
 
+const CHUNK_TIMEOUT_MS = 2000; // no output for a frame after this long: the encoder is abandoned
+
 export default class VideoEncoders {
 	#streams = new Map(); // key -> { signature, ready: Promise<stream> }
 	#tails = new Map();   // key -> promise resolved when the last reserved slot is submitted or cancelled
@@ -23,13 +25,18 @@ export default class VideoEncoders {
 	#stream(key, format, size, bitrateMbps, fps) {
 		const signature = `${format}/${size}/${bitrateMbps}`;
 		const current = this.#streams.get(key);
-		if (current?.signature === signature) return current.ready;
+		// Reuse only a live encoder: Chrome reclaims idle codecs in background pages, and an encoder
+		// that hit an error is closed. A closed one is replaced (its first frame is then a key frame).
+		const alive = current && current.stream?.encoder.state !== "closed" && !current.stream?.broken;
+		if (current?.signature === signature && alive) return current.ready;
 		const ready = (async () => {
 			const old = await current?.ready.catch(() => null);
 			if (old) await VideoEncoders.#retire(old);
 			return this.#create(format, size, bitrateMbps, fps, signature);
 		})();
-		this.#streams.set(key, { signature, ready });
+		const entry = { signature, ready, stream: null };
+		ready.then((s) => (entry.stream = s), () => {});
+		this.#streams.set(key, entry);
 		return ready;
 	}
 
@@ -44,6 +51,13 @@ export default class VideoEncoders {
 		} catch { /* reported by the error callback */ }
 		if (s.encoder.state !== "closed") s.encoder.close();
 		for (const w of s.waiting.splice(0)) w.reject(new Error("video encoder closed"));
+	}
+
+	/** Give up on a stuck encoder: close it, fail its pending frames; the next frame recreates the stream. */
+	static #abandon(s) {
+		s.broken = true;
+		if (s.encoder.state !== "closed") s.encoder.close();
+		for (const w of s.waiting.splice(0)) w.reject(new Error("video encoder stopped answering"));
 	}
 
 	async #create(format, size, bitrateMbps, fps, signature) {
@@ -96,7 +110,14 @@ export default class VideoEncoders {
 					const keyFrame = s.count % keyInterval === 0 || sign !== s.sign || this.#forced.delete(key);
 					s.sign = sign;
 					const frame = new VideoFrame(pixels, { format: "RGBA", codedWidth: size, codedHeight: size, timestamp: Math.round((s.count * 1e6) / fps) });
-					result = new Promise((resolve, reject) => s.waiting.push({ resolve, reject }));
+					result = new Promise((resolve, reject) => {
+						s.waiting.push({ resolve, reject });
+						// A codec that stops answering must not hold this frame (and the renderer) forever.
+						setTimeout(() => {
+							if (!s.waiting.some((w) => w.resolve === resolve)) return;
+							VideoEncoders.#abandon(s);
+						}, CHUNK_TIMEOUT_MS);
+					});
 					s.encoder.encode(frame, { keyFrame });
 					frame.close();
 					s.count++;
