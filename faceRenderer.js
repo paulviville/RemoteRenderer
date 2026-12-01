@@ -148,7 +148,18 @@ export default class FaceRenderer {
 		const size = s.resolution;
 		if (this.#colorTarget?.width !== size) this.#allocate(size);
 		const t0 = performance.now();
+		// Video: reserve this frame's place in its stream now (render() is called in request order;
+		// the read-backs below may complete in another order).
+		const colorFormat = P.COLOR_FORMATS.indexOf(s.colorFormat);
+		const videoSlot = P.isVideoFormat(colorFormat) ? this.video.reserve(request.key) : null;
+		try {
+			return await this.#render(request, s, size, t0, colorFormat, videoSlot);
+		} finally {
+			videoSlot?.cancel(); // no-op once submitted
+		}
+	}
 
+	async #render(request, s, size, t0, colorFormat, videoSlot) {
 		const camera = this.#camera;
 		camera.matrixWorldInverse.fromArray(request.view);
 		camera.matrixWorld.copy(camera.matrixWorldInverse).invert();
@@ -194,11 +205,10 @@ export default class FaceRenderer {
 
 		// Colour rows stay bottom-to-top (GL order); the client uploads them without flipping.
 		const flags = (s.depthDeflate ? P.DEPTH_DEFLATE : 0) | (s.depthDelta && bits > 8 ? P.DEPTH_DELTA : 0);
-		const colorFormat = P.COLOR_FORMATS.indexOf(s.colorFormat);
-		const isVideo = P.isVideoFormat(colorFormat);
-		// Video: encode on this thread now, so the frames of a stream enter their encoder in request order.
+		const isVideo = videoSlot !== null;
+		// Video: encoded on this thread (WebCodecs), in stream order thanks to the reserved slot.
 		const videoChunk = isVideo
-			? this.video.encode(request.key, colorPixels, size, { format: s.colorFormat, bitrateMbps: s.videoBitrate, fps: s.maxFps, keyInterval: s.keyInterval })
+			? videoSlot.submit(colorPixels, size, { format: s.colorFormat, bitrateMbps: s.videoBitrate, fps: s.maxFps, keyInterval: s.keyInterval, sign: request.sign })
 			: null;
 		const tv = performance.now();
 		const encoded = await this.#encode({

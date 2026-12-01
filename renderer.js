@@ -42,7 +42,7 @@ const settings = {
 	view: "scene",
 };
 const stats = {
-	state: "disconnected", clients: 0, requests: 0, framesPerSecond: 0,
+	state: "disconnected", clients: 0, requests: 0, keyRequests: 0, framesPerSecond: 0,
 	renderMs: 0, readMs: 0, encodeMs: 0, kBPerFrame: 0, Mbps: 0, inFlight: 0, pending: 0, bufferedKB: 0,
 };
 
@@ -137,6 +137,12 @@ setInterval(() => {
 }, 1000);
 
 function onMessage(buffer, clientId, channel) {
+	if (P.messageType(buffer) === P.MSG_KEY_REQUEST) {
+		const { eye, axis } = P.decodeKeyRequest(buffer);
+		faceRenderer.video.forceKey(`${clientId}/${eye}/${axis}`);
+		stats.keyRequests++;
+		return;
+	}
 	if (P.messageType(buffer) !== P.MSG_REQUEST) return;
 	const request = P.decodeRequest(buffer);
 	request.key = `${clientId}/${request.eye}/${request.axis}`;
@@ -241,7 +247,7 @@ refreshEditTargets();
 setInterval(() => (editState.mode = sceneView.gizmoMode), 250);
 
 const statsFolder = gui.addFolder("Stats (last second)");
-for (const key of ["requests", "framesPerSecond", "renderMs", "readMs", "encodeMs", "kBPerFrame", "Mbps", "inFlight", "pending", "bufferedKB"]) {
+for (const key of ["requests", "keyRequests", "framesPerSecond", "renderMs", "readMs", "encodeMs", "kBPerFrame", "Mbps", "inFlight", "pending", "bufferedKB"]) {
 	statsFolder.add(stats, key).listen().disable();
 }
 

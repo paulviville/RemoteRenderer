@@ -1,33 +1,52 @@
 /**
  * VideoEncoders — one WebCodecs VideoEncoder per face stream (client / eye / axis).
- * Frames of a stream must be encoded and sent in order (delta frames reference the previous ones);
- * outputs come back in input order, so each encode() call resolves with its own chunk.
- * A key frame is forced on the first frame, every `keyInterval` frames, and after a reconfiguration
- * (resolution, codec or bitrate change).
+ *
+ * Order: frames of a stream must enter their encoder in request order (delta frames reference the
+ * previous ones). A slot is reserved synchronously when the frame is issued (`reserve`); its frame is
+ * submitted only after every earlier slot of the stream has been submitted or cancelled, whatever
+ * order the GPU read-backs complete in. Outputs come back in input order, so each submission resolves
+ * with its own chunk.
+ *
+ * Key frames: on the first frame, every `keyInterval` frames, after a reconfiguration (resolution,
+ * codec or bitrate change), when the face changes side (`sign`: a different image, nothing to predict
+ * from), and on request (`forceKey`, sent by a client whose decoder lost the stream).
  */
 import * as P from "../HoloCube/src/remote/protocol.js";
 
 export default class VideoEncoders {
-	#streams = new Map(); // key -> { signature, ready: Promise<{ encoder, signature, count, waiting }> }
+	#streams = new Map(); // key -> { signature, ready: Promise<stream> }
+	#tails = new Map();   // key -> promise resolved when the last reserved slot is submitted or cancelled
+	#forced = new Set();  // keys whose next frame must be a key frame
 
 	/** The stream for `key`, (re)created when its settings change. Memoized as a promise so that
-	 *  concurrent calls share one encoder and keep their order. */
+	 *  concurrent calls share one encoder. */
 	#stream(key, format, size, bitrateMbps, fps) {
 		const signature = `${format}/${size}/${bitrateMbps}`;
 		const current = this.#streams.get(key);
 		if (current?.signature === signature) return current.ready;
 		const ready = (async () => {
 			const old = await current?.ready.catch(() => null);
-			if (old && old.encoder.state !== "closed") old.encoder.close();
+			if (old) await VideoEncoders.#retire(old);
 			return this.#create(format, size, bitrateMbps, fps, signature);
 		})();
 		this.#streams.set(key, { signature, ready });
 		return ready;
 	}
 
-	async #create(format, size, bitrateMbps, fps, signature) {
-		let s;
+	/**
+	 * Stop an encoder without losing its queued frames: flush (emits their chunks), then close.
+	 * VideoEncoder.close() alone discards queued frames without calling output or error, which would
+	 * leave their callers waiting forever.
+	 */
+	static async #retire(s) {
+		try {
+			if (s.encoder.state === "configured") await s.encoder.flush();
+		} catch { /* reported by the error callback */ }
+		if (s.encoder.state !== "closed") s.encoder.close();
+		for (const w of s.waiting.splice(0)) w.reject(new Error("video encoder closed"));
+	}
 
+	async #create(format, size, bitrateMbps, fps, signature) {
 		const config = {
 			codec: P.VIDEO_CODECS[format],
 			width: size,
@@ -40,7 +59,7 @@ export default class VideoEncoders {
 		const { supported } = await VideoEncoder.isConfigSupported(config);
 		if (!supported) throw new Error(`${format} (${config.codec}) at ${size}² is not supported by this browser`);
 
-		s = { signature, count: 0, waiting: [] };
+		const s = { signature, count: 0, sign: 0, waiting: [] };
 		s.encoder = new VideoEncoder({
 			output: (chunk) => {
 				const data = new Uint8Array(chunk.byteLength);
@@ -57,26 +76,52 @@ export default class VideoEncoders {
 	}
 
 	/**
-	 * @param {string} key  stream id ("client/eye/axis")
-	 * @param {Uint8Array} pixels  RGBA, size × size
-	 * @returns {Promise<{data: Uint8Array, key: boolean}>}
+	 * Reserve the next position of stream `key`. Call synchronously when the frame is issued, then
+	 * exactly one of `submit` or `cancel` on the returned slot.
+	 * @returns {{ submit: (pixels: Uint8Array, size: number, o: {format: string, bitrateMbps: number, fps: number, keyInterval: number, sign: number}) => Promise<{data: Uint8Array, key: boolean}>, cancel: () => void }}
 	 */
-	async encode(key, pixels, size, { format, bitrateMbps, fps, keyInterval }) {
-		const s = await this.#stream(key, format, size, bitrateMbps, fps);
-		const frame = new VideoFrame(pixels, { format: "RGBA", codedWidth: size, codedHeight: size, timestamp: Math.round((s.count * 1e6) / fps) });
-		const result = new Promise((resolve, reject) => s.waiting.push({ resolve, reject }));
-		s.encoder.encode(frame, { keyFrame: s.count % keyInterval === 0 });
-		frame.close();
-		s.count++;
-		return result;
+	reserve(key) {
+		const previous = this.#tails.get(key) ?? Promise.resolve();
+		let release;
+		const done = new Promise((resolve) => (release = resolve));
+		this.#tails.set(key, done);
+		let used = false;
+		return {
+			submit: async (pixels, size, { format, bitrateMbps, fps, keyInterval, sign }) => {
+				used = true;
+				let result;
+				try {
+					await previous;
+					const s = await this.#stream(key, format, size, bitrateMbps, fps);
+					const keyFrame = s.count % keyInterval === 0 || sign !== s.sign || this.#forced.delete(key);
+					s.sign = sign;
+					const frame = new VideoFrame(pixels, { format: "RGBA", codedWidth: size, codedHeight: size, timestamp: Math.round((s.count * 1e6) / fps) });
+					result = new Promise((resolve, reject) => s.waiting.push({ resolve, reject }));
+					s.encoder.encode(frame, { keyFrame });
+					frame.close();
+					s.count++;
+				} finally {
+					release(); // the next slot may submit (its frame is now behind this one in the encoder)
+				}
+				return result;
+			},
+			cancel: () => { if (!used) { used = true; release(); } },
+		};
+	}
+
+	/** Make the next frame of stream `key` a key frame. */
+	forceKey(key) {
+		this.#forced.add(key);
 	}
 
 	/** Close the streams whose key starts with `prefix` (a client that left). */
 	close(prefix) {
 		for (const [key, entry] of this.#streams) {
 			if (!key.startsWith(prefix)) continue;
-			entry.ready.then((s) => { if (s.encoder.state !== "closed") s.encoder.close(); }).catch(() => {});
+			entry.ready.then((s) => VideoEncoders.#retire(s)).catch(() => {});
 			this.#streams.delete(key);
+			this.#tails.delete(key);
+			this.#forced.delete(key);
 		}
 	}
 }
