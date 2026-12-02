@@ -64,7 +64,7 @@ await addExtraContent(remote, requestedContent);
 // Automatic content: until the user picks content (checkbox or ?content=), show the content that
 // matches the connected displays — the Venice mask for spheres, the lungs for cubes.
 let contentLocked = requestedContent.length > 0;
-const AUTO_CONTENT = { 0: "lungs", 1: "veniceMask" };
+const AUTO_CONTENT = { 0: "lungs", 1: "veniceMask", 2: "veniceMask" };
 function autoContent(types) {
 	if (contentLocked || !types.size) return;
 	const wanted = new Set([...types].map((d) => AUTO_CONTENT[d]).filter((n) => remote.content[n]));
@@ -160,7 +160,7 @@ setInterval(() => {
 	Object.assign(win, { start: performance.now(), frames: 0, bytes: 0, render: 0, read: 0, encode: 0 });
 }, 1000);
 
-const displayTypes = new Map(); // client id -> protocol display type (cube / sphere)
+const displayTypes = new Map(); // client id -> protocol display type (cube / sphere / scan)
 function onMessage(buffer, clientId, channel) {
 	if (P.messageType(buffer) === P.MSG_KEY_REQUEST) {
 		const { eye, axis } = P.decodeKeyRequest(buffer);
@@ -216,7 +216,7 @@ connection.add(settings, "room");
 connection.add({ connect }, "connect").name("(re)connect");
 connection.add(stats, "state").listen().disable();
 connection.add(stats, "clients").listen().disable();
-connection.add(stats, "displays").name("displays (cube / sphere)").listen().disable();
+connection.add(stats, "displays").name("displays (cube / sphere / scan)").listen().disable();
 
 const encoding = gui.addFolder("Encoding");
 encoding.add(settings, "resolution", [256, 512, 768, 1024, 2048]).name("face resolution (px)");
