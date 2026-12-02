@@ -19,6 +19,7 @@
 import * as THREE from "../HoloCube/three/three.module.js";
 import { GUI } from "../HoloCube/three/libs/lil-gui.module.min.js";
 import { createRemoteScene } from "../HoloCube/src/scene/remoteScene.js";
+import { addExtraContent } from "./content.js";
 import { connectRenderer } from "../HoloCube/src/remote/peer.js";
 import * as P from "../HoloCube/src/remote/protocol.js";
 import FaceRenderer from "./faceRenderer.js";
@@ -42,7 +43,7 @@ const settings = {
 	view: "scene",
 };
 const stats = {
-	state: "disconnected", clients: 0, requests: 0, keyRequests: 0, framesPerSecond: 0,
+	state: "disconnected", clients: 0, displays: "–", requests: 0, keyRequests: 0, framesPerSecond: 0,
 	renderMs: 0, readMs: 0, encodeMs: 0, kBPerFrame: 0, Mbps: 0, inFlight: 0, pending: 0, bufferedKB: 0,
 };
 
@@ -54,6 +55,8 @@ document.body.prepend(renderer.domElement);
 window.addEventListener("resize", () => renderer.setSize(window.innerWidth, window.innerHeight));
 
 const remote = await createRemoteScene("../HoloCube/");
+// Content: lungs, knots (HoloCube) and veniceMask (HoloSphere). ?content=veniceMask shows only the mask.
+await addExtraContent(remote, (query.get("content") ?? "").split(",").filter(Boolean));
 const faceRenderer = new FaceRenderer(renderer, remote.scene, { workers: 2 });
 const sceneView = new SceneView(renderer, remote.scene, remote.content);
 
@@ -132,10 +135,12 @@ setInterval(() => {
 		pending: pending.size,
 		bufferedKB: Math.round([...channels.values()].reduce((sum, c) => sum + c.bufferedAmount, 0) / 1024),
 		clients: channels.size,
+		displays: [...new Set(displayTypes.values())].map((d) => P.DISPLAY_TYPES[d] ?? d).join(" · ") || "–",
 	});
 	Object.assign(win, { start: performance.now(), frames: 0, bytes: 0, render: 0, read: 0, encode: 0 });
 }, 1000);
 
+const displayTypes = new Map(); // client id -> protocol display type (cube / sphere)
 function onMessage(buffer, clientId, channel) {
 	if (P.messageType(buffer) === P.MSG_KEY_REQUEST) {
 		const { eye, axis } = P.decodeKeyRequest(buffer);
@@ -146,6 +151,7 @@ function onMessage(buffer, clientId, channel) {
 	if (P.messageType(buffer) !== P.MSG_REQUEST) return;
 	const request = P.decodeRequest(buffer);
 	request.key = `${clientId}/${request.eye}/${request.axis}`;
+	displayTypes.set(clientId, request.displayType);
 	request.channel = channel;
 	request.receivedAt = performance.now();
 	pending.set(request.key, request);
@@ -169,6 +175,7 @@ function connect() {
 			stats.state = "serving";
 		},
 		onClientClosed: (clientId) => {
+			displayTypes.delete(clientId);
 			channels.delete(clientId);
 			for (const key of [...lastRender.keys()]) if (key.startsWith(`${clientId}/`)) lastRender.delete(key);
 			sceneView.removeFrusta(`${clientId}/`);
@@ -186,6 +193,7 @@ connection.add(settings, "room");
 connection.add({ connect }, "connect").name("(re)connect");
 connection.add(stats, "state").listen().disable();
 connection.add(stats, "clients").listen().disable();
+connection.add(stats, "displays").name("displays (cube / sphere)").listen().disable();
 
 const encoding = gui.addFolder("Encoding");
 encoding.add(settings, "resolution", [256, 512, 768, 1024, 2048]).name("face resolution (px)");

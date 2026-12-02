@@ -17,6 +17,7 @@ Then open http://localhost:8090/RemoteRenderer/ (renderer) and HoloCube with *Fr
 | `faceRenderer.js` | Render one face request: scene → colour + quantized depth, read-back (sync or async), encoding in a worker pool. |
 | `encoder.worker.js` | Colour (JPEG/WebP/PNG) and depth (packing, delta, deflate) encoding off the main thread. |
 | `sceneView.js` | Interactive scene view: orbit camera, face frusta, model loading (.glb/.gltf/.obj), transform gizmo. |
+| `content.js` | Extra content: the Venice mask of HoloSphere (`../HoloSphere/venice_mask.glb`, Draco); `?content=veniceMask` shows only the mask. |
 
-Shared with HoloCube (imported from `../HoloCube/`): three.js, `src/scene/remoteScene.js`, `src/remote/protocol.js`, `src/remote/peer.js`.
+Shared with HoloCube (imported from `../HoloCube/`): three.js (with the Draco loader), `src/scene/remoteScene.js`, `src/remote/protocol.js`, `src/remote/peer.js`. Serves HoloSphere clients too (one frame per eye, `displayType` sphere); the connected display types show in the Connection folder.
 Protocol, settings and measurements: `../HoloCube/docs/REMOTE.md`.
