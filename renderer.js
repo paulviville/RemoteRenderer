@@ -27,7 +27,9 @@ import SceneView from "./sceneView.js";
 
 const query = new URLSearchParams(location.search);
 const settings = {
-	signalUrl: query.get("signal") ?? location.origin,
+	// Same default as the clients: the signaling server on port 8090 of this host (works when the page
+	// itself is served by another server, e.g. Live Server). Override with ?signal=.
+	signalUrl: query.get("signal") ?? `${location.protocol}//${location.hostname}:8090`,
 	room: query.get("room") ?? "default",
 	resolution: Number(query.get("resolution") ?? 1024),
 	colorFormat: "image/jpeg",
@@ -56,7 +58,25 @@ window.addEventListener("resize", () => renderer.setSize(window.innerWidth, wind
 
 const remote = await createRemoteScene("../HoloCube/");
 // Content: lungs, knots (HoloCube) and veniceMask (HoloSphere). ?content=veniceMask shows only the mask.
-await addExtraContent(remote, (query.get("content") ?? "").split(",").filter(Boolean));
+const requestedContent = (query.get("content") ?? "").split(",").filter(Boolean);
+await addExtraContent(remote, requestedContent);
+
+// Automatic content: until the user picks content (checkbox or ?content=), show the content that
+// matches the connected displays — the Venice mask for spheres, the lungs for cubes.
+let contentLocked = requestedContent.length > 0;
+const AUTO_CONTENT = { 0: "lungs", 1: "veniceMask" };
+function autoContent(types) {
+	if (contentLocked || !types.size) return;
+	const wanted = new Set([...types].map((d) => AUTO_CONTENT[d]).filter((n) => remote.content[n]));
+	if (!wanted.size) return;
+	let changed = false;
+	for (const [name, object] of Object.entries(remote.content)) {
+		const visible = wanted.has(name);
+		if (object.visible !== visible) { object.visible = visible; changed = true; }
+	}
+	if (changed) refreshVisibility?.();
+}
+let refreshVisibility = null;
 const faceRenderer = new FaceRenderer(renderer, remote.scene, { workers: 2 });
 const sceneView = new SceneView(renderer, remote.scene, remote.content);
 
@@ -151,7 +171,10 @@ function onMessage(buffer, clientId, channel) {
 	if (P.messageType(buffer) !== P.MSG_REQUEST) return;
 	const request = P.decodeRequest(buffer);
 	request.key = `${clientId}/${request.eye}/${request.axis}`;
-	displayTypes.set(clientId, request.displayType);
+	if (displayTypes.get(clientId) !== request.displayType) {
+		displayTypes.set(clientId, request.displayType);
+		autoContent(new Set(displayTypes.values()));
+	}
 	request.channel = channel;
 	request.receivedAt = performance.now();
 	pending.set(request.key, request);
@@ -225,7 +248,8 @@ const refreshEditTargets = () => {
 	editController?.destroy();
 	editController = sceneFolder.add(editState, "target", ["none", ...sceneView.objects.keys()]).name("edit (gizmo)").onChange((v) => sceneView.edit(v));
 };
-const addVisibility = (name, object) => visibility.add(object, "visible").name(name);
+const addVisibility = (name, object) => visibility.add(object, "visible").name(name).onChange(() => { contentLocked = true; });
+refreshVisibility = () => visibility.controllers.forEach((c) => c.updateDisplay());
 for (const [name, object] of sceneView.objects) addVisibility(name, object);
 
 const fileInput = Object.assign(document.createElement("input"), { type: "file", accept: ".glb,.gltf,.obj", hidden: true });
